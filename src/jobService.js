@@ -701,14 +701,14 @@ async function fetchDirectContactJobs(options = {}) {
     pool.push(wj);
   }
 
-  // 2) BR & Channel sources
+  // 2) BR & Channel sources that actually contain direct recruiter emails
   if (scope === 'all' || scope === 'br') {
     tasks.push(
       fetchAllSources({
-        sources: ['github', 'devvagas', 'telegram', 'apinfo', 'meupadrinho', 'remotar', 'solides', 'gupy'],
-        includeRemoteEn: scope === 'all',
+        sources: ['github', 'telegram', 'apinfo'],
+        includeRemoteEn: false,
         maxAgeDays,
-        resolveDetails: true,
+        resolveDetails: false,
         termoBusca: typeof query === 'string' ? query : ''
       }).then((res) => {
         for (const j of res.jobs || []) pool.push(j);
@@ -716,14 +716,15 @@ async function fetchDirectContactJobs(options = {}) {
     );
   }
 
-  // 3) International / Gringa sources (HN Who is Hiring, YC, Wellfound, GetOnBoard, etc.)
+  // 3) International / Gringa direct-email source (HN Who is Hiring)
   if (scope === 'all' || scope === 'gringa') {
     tasks.push(
       fetchHotGringaJobs({
         track: 'all',
+        portal: 'hnhiring',
         directOnly: true,
         limit: 30,
-        maxAgeDays,
+        maxAgeDays: Math.max(maxAgeDays, 35),
         minScore: 0,
         validateLinks: false
       }).then((res) => {

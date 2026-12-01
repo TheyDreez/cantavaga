@@ -1595,7 +1595,8 @@ async function runCommandTree(cmd, from, sendReply) {
       maxJobAgeDays: config.maxJobAgeDays,
       enableLinkCheck: config.enableLinkCheck !== false,
       limit: fetchLimit,
-      maxCandidatesToValidate: Math.max(fetchLimit * 3, 15)
+      maxCandidatesToValidate: Math.min(Math.max(fetchLimit * 2, 6), 10),
+      validationTimeoutMs: 3500
     });
     recordFetchStats(res.stats);
     let rawJobs = res.jobs || [];
@@ -2874,7 +2875,7 @@ async function startServicesLoop() {
               return;
             }
             try {
-              await runCommandTree({ cmd, from, sendReply });
+              await runCommandTree(cmd, from, sendReply);
             } finally {
               release();
             }
