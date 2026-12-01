@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: vaguinhas
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vaguinhas_dev}
+      POSTGRES_DB: vaguinhas
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vaguinhas -d vaguinhas"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  bot:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      PORT: 3000
+      DATABASE_URL: postgresql://vaguinhas:${POSTGRES_PASSWORD:-vaguinhas_dev}@postgres:5432/vaguinhas
+      PG_SSL: "false"
+      TRANSPORTS: ${TRANSPORTS:-telegram}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      WA_QR_WEB_ENABLED: ${WA_QR_WEB_ENABLED:-false}
+      QR_TOKEN: ${QR_TOKEN:-}
+      WA_ADMIN_JIDS: ${WA_ADMIN_JIDS:-}
+      TELEGRAM_ADMIN_IDS: ${TELEGRAM_ADMIN_IDS:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:3000}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+
+volumes:
+  pgdata:

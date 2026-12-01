@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: cantavaga-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: TRANSPORTS
+        value: telegram
+      - key: WA_QR_WEB_ENABLED
+        value: "false"
+      - key: WA_MAX_CONCURRENT_JOBS
+        value: "2"
+      - key: WA_MAX_RSS_MB
+        value: "420"
+      - key: DATABASE_URL
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: QR_TOKEN
+        generateValue: true
+      - key: API_KEY
+        generateValue: true
+      - key: GITHUB_TOKEN
+        sync: false

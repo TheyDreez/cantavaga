@@ -1,0 +1,37 @@
+{
+  "levels": [
+    "estagio",
+    "junior",
+    "pleno"
+  ],
+  "intervalMinutes": 30,
+  "maxPerCycle": 2,
+  "autoBroadcast": true,
+  "targetGroups": [],
+  "locationFilter": "todos",
+  "keywordFilter": [],
+  "techFilter": [],
+  "companyBlocklist": [],
+  "includeRemoteEn": true,
+  "maxJobAgeDays": 14,
+  "enableLinkCheck": true,
+  "gringaMaxAgeDays": 10,
+  "gringaMinScore": 55,
+  "enabledSources": [
+    "meupadrinho",
+    "br_ats",
+    "github",
+    "remotar",
+    "solides",
+    "gupy",
+    "trampos",
+    "jobicy",
+    "remoteok",
+    "remotive",
+    "himalayas",
+    "devvagas",
+    "telegram"
+  ],
+  "listenWhatsAppChannels": false,
+  "whatsappChannels": []
+}
