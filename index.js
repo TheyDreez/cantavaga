@@ -2200,13 +2200,27 @@ function scheduleReconnect(delayMs = 5000) {
 async function connectToWhatsApp() {
   const baileys = await import('@whiskeysockets/baileys');
   const makeWASocket = baileys.default?.default || baileys.default || baileys.makeWASocket;
-  const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } = baileys;
+  const {
+    useMultiFileAuthState,
+    DisconnectReason,
+    fetchLatestWaWebVersion,
+    fetchLatestBaileysVersion,
+    Browsers
+  } = baileys;
 
   const usingPg = Boolean(getPool());
   const auth = usingPg ? await usePostgresAuthState() : await useMultiFileAuthState(AUTH_DIR);
   const { state, saveCreds } = auth;
 
-  const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+  let version;
+  if (typeof fetchLatestWaWebVersion === 'function') {
+    const waRes = await fetchLatestWaWebVersion().catch(() => null);
+    if (waRes?.version) version = waRes.version;
+  }
+  if (!version && typeof fetchLatestBaileysVersion === 'function') {
+    const bRes = await fetchLatestBaileysVersion().catch(() => null);
+    if (bRes?.version) version = bRes.version;
+  }
 
   connectionStatus = 'connecting';
 
