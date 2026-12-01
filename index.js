@@ -2215,11 +2215,11 @@ async function connectToWhatsApp() {
   let version;
   if (typeof fetchLatestWaWebVersion === 'function') {
     const waRes = await fetchLatestWaWebVersion().catch(() => null);
-    if (Array.isArray(waRes?.version) && waRes.version.length === 3) {
+    if (waRes?.isLatest === true && Array.isArray(waRes?.version) && waRes.version.length === 3) {
       version = waRes.version;
     }
   }
-  if (!version) {
+  if (!version || version[2] < 1056633114) {
     version = [2, 3000, 1056633114];
   }
   console.log(`[WhatsApp] Usando versao WA Web: ${version.join('.')}`);
