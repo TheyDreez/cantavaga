@@ -2161,21 +2161,22 @@ async function fetchAllSources(options = {}) {
   const perSourceCounts = {};
   const allJobs = [];
 
-  const results = await Promise.allSettled(
-    enabled.map(async (sourceId) => {
-      const jobs = await fetchFromSource(sourceId, options);
-      return { sourceId, jobs };
-    })
-  );
-
-  for (const res of results) {
-    if (res.status === 'fulfilled') {
-      const { sourceId, jobs } = res.value;
-      const filteredJobs = jobs.filter((j) => !TALENT_POOL_TITLE_REGEX.test(j?.title || ''));
-      perSourceCounts[sourceId] = filteredJobs.length;
-      allJobs.push(...filteredJobs);
+  const concurrency = Math.max(1, Math.min(4, Number(options.sourceConcurrency) || 3));
+  let idx = 0;
+  async function worker() {
+    while (idx < enabled.length) {
+      const sourceId = enabled[idx++];
+      try {
+        const jobs = await fetchFromSource(sourceId, options);
+        const filteredJobs = jobs.filter((j) => !TALENT_POOL_TITLE_REGEX.test(j?.title || ''));
+        perSourceCounts[sourceId] = filteredJobs.length;
+        allJobs.push(...filteredJobs);
+      } catch {
+        perSourceCounts[sourceId] = 0;
+      }
     }
   }
+  await Promise.all(Array.from({ length: Math.min(concurrency, enabled.length) }, () => worker()));
 
   return {
     jobs: allJobs,

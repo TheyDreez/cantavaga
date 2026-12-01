@@ -75,7 +75,7 @@ function getCached(key) {
 }
 
 function setCached(key, value) {
-  if (atsCache.size >= 160) {
+  if (atsCache.size >= 60) {
     const oldest = atsCache.keys().next().value;
     if (oldest !== undefined) atsCache.delete(oldest);
   }
@@ -258,7 +258,7 @@ async function mapBounded(items, concurrency, fn) {
   return results;
 }
 
-async function fetchAtsBucket(bucketName, { withGreenhouseContent = true, concurrency = 4 } = {}) {
+async function fetchAtsBucket(bucketName, { withGreenhouseContent = true, concurrency = 2 } = {}) {
   const bucket = ATS_CATALOG[bucketName];
   if (!bucket) return [];
 
