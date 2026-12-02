@@ -27,6 +27,51 @@ function createTelegramTransport({ token, onCommand, logger = console }) {
   let connected = false;
   let offset = 0;
   let pollAbort = null;
+  let activeTasks = 0;
+  const maxConcurrentTasks = 4;
+  const maxPendingPerChat = 3;
+  const chatQueues = new Map();
+
+  function enqueueCommandTask(chatKey, taskFn) {
+    let q = chatQueues.get(chatKey);
+    if (!q) {
+      q = { items: [], running: false };
+      chatQueues.set(chatKey, q);
+    }
+    if (q.items.length >= maxPendingPerChat) {
+      return false;
+    }
+    q.items.push(taskFn);
+    const pump = () => {
+      if (!running || q.running || q.items.length === 0) {
+        if (!q.running && q.items.length === 0) chatQueues.delete(chatKey);
+        return;
+      }
+      if (activeTasks >= maxConcurrentTasks) {
+        setTimeout(pump, 100);
+        return;
+      }
+      const next = q.items.shift();
+      q.running = true;
+      activeTasks += 1;
+      Promise.resolve()
+        .then(next)
+        .catch((err) => {
+          logger.error('[Telegram] Erro ao processar comando:', err?.message || err);
+        })
+        .finally(() => {
+          q.running = false;
+          activeTasks = Math.max(0, activeTasks - 1);
+          if (q.items.length > 0 && running) {
+            pump();
+          } else if (q.items.length === 0) {
+            chatQueues.delete(chatKey);
+          }
+        });
+    };
+    pump();
+    return true;
+  }
 
   async function apiCall(method, payload = {}, timeoutMs = 15000) {
     const res = await axios.post(`${apiBase}/${method}`, payload, {
@@ -62,6 +107,21 @@ function createTelegramTransport({ token, onCommand, logger = console }) {
         });
 
         if (res.status !== 200 || !res.data?.ok) {
+          if (res.status === 429) {
+            const retrySec = Math.max(1, Number(res.data?.parameters?.retry_after) || 5);
+            logger.warn?.(`[Telegram] Rate limit 429 no polling. Aguardando ${retrySec}s...`);
+            await new Promise((r) => setTimeout(r, retrySec * 1000));
+            continue;
+          }
+          if (res.status === 401 || res.status === 409) {
+            connected = false;
+            logger.error(
+              `[Telegram] Erro critico HTTP ${res.status} (${res.data?.description || 'verificar token/instancia duplicada'}).`
+            );
+            await new Promise((r) => setTimeout(r, 15000));
+            continue;
+          }
+          connected = false;
           await new Promise((r) => setTimeout(r, 3000));
           continue;
         }
@@ -82,15 +142,17 @@ function createTelegramTransport({ token, onCommand, logger = console }) {
           const destinationId = `tg:${chatId}`;
 
           if (typeof onCommand === 'function') {
-            await onCommand({
-              transport: 'telegram',
-              rawText: normalizedText,
-              from: destinationId,
-              senderId: userId ? `tg:${userId}` : destinationId,
-              isGroup,
-              messageId: String(msg.message_id),
-              sendReply: async (replyText) => sendMessage(destinationId, replyText)
-            });
+            enqueueCommandTask(destinationId, () =>
+              onCommand({
+                transport: 'telegram',
+                rawText: normalizedText,
+                from: destinationId,
+                senderId: userId ? `tg:${userId}` : destinationId,
+                isGroup,
+                messageId: String(msg.message_id),
+                sendReply: async (replyText) => sendMessage(destinationId, replyText)
+              })
+            );
           }
         }
       } catch (err) {

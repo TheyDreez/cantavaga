@@ -24,7 +24,7 @@ function createTrafficGuard(env = process.env, now = Date.now, options = {}) {
   const getDynamicGroups =
     typeof options.getApprovedGroups === 'function' ? options.getApprovedGroups : () => [];
   const maxActive = Math.max(1, Number(env.WA_MAX_CONCURRENT_JOBS) || 2);
-  const maxRssBytes = Math.max(256, Number(env.WA_MAX_RSS_MB) || 360) * 1024 * 1024;
+  const maxRssBytes = Math.max(256, Number(env.WA_MAX_RSS_MB) || 430) * 1024 * 1024;
 
   const last = new Map();
   let active = 0;

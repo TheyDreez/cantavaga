@@ -871,9 +871,22 @@ async function seedInitialBacklogSilently(config, seenJobs) {
   }
 }
 
+let sharedOutboxPool = null;
+let sharedOutboxInstance = null;
+
+function getSharedOutbox(db) {
+  if (!db) return null;
+  if (sharedOutboxPool !== db || !sharedOutboxInstance) {
+    sharedOutboxPool = db;
+    sharedOutboxInstance = createOutbox(db);
+  }
+  return sharedOutboxInstance;
+}
+
 async function checkAndBroadcastJobs() {
-  if (!sock || connectionStatus !== 'open' || isChecking) return null;
+  if (isChecking) return null;
   if (!groupBroadcastEnabled() && !privateAlertsEnabled()) return null;
+  if (!getPool() && !transportRegistry.isAnyConnected()) return null;
 
   const release = traffic.acquire();
   if (!release) return null;
@@ -966,7 +979,7 @@ async function checkAndBroadcastJobs() {
     }
 
     if (db) {
-      const outbox = createOutbox(db);
+      const outbox = getSharedOutbox(db);
       let queued = 0;
       let jobsQueued = 0;
 
@@ -1014,8 +1027,10 @@ async function checkAndBroadcastJobs() {
           }
         }
         const inserted = await outbox.enqueue(rows);
-        await saveSeenJobs(job, seenJobs);
-        if (inserted > 0) jobsQueued += 1;
+        if (inserted > 0) {
+          await saveSeenJobs(job, seenJobs);
+          jobsQueued += 1;
+        }
         queued += inserted;
       }
 
@@ -1031,13 +1046,9 @@ async function checkAndBroadcastJobs() {
     // Fallback para modo local sem PostgreSQL
     let sentJobsCount = 0;
     const toDeliver = allFreshCandidates.slice(0, maxToSend);
-    const localOverflow = allFreshCandidates.slice(maxToSend);
-    if (localOverflow.length > 0) {
-      await saveSeenJobs(localOverflow, seenJobs);
-    }
 
     for (const candidate of toDeliver) {
-      if (connectionStatus !== 'open' || !sock) break;
+      if (!transportRegistry.isAnyConnected()) break;
       if (sentJobsCount >= maxToSend) break;
       if (isJobSeen(candidate, seenJobs)) continue;
 
@@ -1056,8 +1067,6 @@ async function checkAndBroadcastJobs() {
         continue;
       }
 
-      await saveSeenJobs(jobData, seenJobs);
-
       const baseText = sanitizeDashes(formatBroadcastCard(jobData)).trim();
       if (!baseText) continue;
       const id = await rememberCard(null, buildCanonicalId(jobData), baseText);
@@ -1065,6 +1074,8 @@ async function checkAndBroadcastJobs() {
 
       let deliveredToAny = false;
       for (const targetJid of targetGroups) {
+        const adapter = transportRegistry.resolve(targetJid);
+        if (!adapter || !adapter.isConnected()) continue;
         try {
           await transportRegistry.sendMessage(targetJid, msgText);
           deliveredToAny = true;
@@ -1075,6 +1086,7 @@ async function checkAndBroadcastJobs() {
       }
 
       if (deliveredToAny) {
+        await saveSeenJobs(jobData, seenJobs);
         sentJobsCount += 1;
       }
     }
@@ -1112,7 +1124,7 @@ async function drainOutbox() {
 
   try {
     const db = getPool();
-    const outbox = createOutbox(db);
+    const outbox = getSharedOutbox(db);
     await outbox.sweep();
 
     for (let i = 0; i < 10; i++) {
@@ -1126,12 +1138,11 @@ async function drainOutbox() {
         groups,
         allowAlerts: privateAlertsEnabled(),
         prepare: async (row) => {
-          const isDirectMailto = String(row.vacancy_url || '').toLowerCase().startsWith('mailto:');
-          if (!isDirectMailto) {
-            const check = await validateUrl(row.vacancy_url, { timeoutMs: 6500 });
-            if (check.status === 'closed') return 'failed';
-            if (check.status !== 'open') return 'pending';
+          const adapter = transportRegistry.resolve(row.destination_id);
+          if (loadConfig().autoBroadcast === false || !adapter || !adapter.isConnected()) {
+            return 'pending';
           }
+          if (new Date(row.expires_at).getTime() <= Date.now()) return 'failed';
           if (row.delivery_kind === 'alert') {
             if (!privateAlertsEnabled()) return 'pending';
             const { rows } = await db.query('SELECT enabled FROM vz_alerts WHERE jid=$1', [row.destination_id]);
@@ -1143,11 +1154,12 @@ async function drainOutbox() {
           ) {
             return 'pending';
           }
-          const adapter = transportRegistry.resolve(row.destination_id);
-          if (loadConfig().autoBroadcast === false || !adapter || !adapter.isConnected()) {
-            return 'pending';
+          const isDirectMailto = String(row.vacancy_url || '').toLowerCase().startsWith('mailto:');
+          if (!isDirectMailto) {
+            const check = await validateUrl(row.vacancy_url, { timeoutMs: 6500 });
+            if (check.status === 'closed') return 'failed';
+            if (check.status !== 'open') return 'pending';
           }
-          if (new Date(row.expires_at).getTime() <= Date.now()) return 'failed';
           return 'send';
         },
         send: async (row) => {
@@ -1162,7 +1174,7 @@ async function drainOutbox() {
         }
       });
 
-      if (result === 'deferred') continue;
+      if (result === 'deferred' || result === 'unknown') continue;
       if (result !== 'sent') break;
       sent += 1;
       await new Promise((resolve) => setTimeout(resolve, nextSendDelayMs()));
@@ -1669,8 +1681,12 @@ async function runCommandTree(cmd, from, sendReply) {
       metaParts.push(job.techs.slice(0, 4).join(', '));
     }
 
+    const chatId = String(from || '');
+    const isGroupChat = chatId.endsWith('@g.us') || /^tg:-\d+$/.test(chatId);
     const contactLine = validDirect
-      ? `Candidatura: ${validDirect}${directSubject ? ` (Assunto: ${directSubject})` : ''}`
+      ? isGroupChat
+        ? 'Contato direto disponivel no !email (envie no privado)'
+        : `Candidatura: ${validDirect}${directSubject ? ` (Assunto: ${directSubject})` : ''}`
       : '';
 
     cards.push([headParts.join(' | '), metaParts.join(' | '), contactLine, link].filter(Boolean).join('\n'));
@@ -2249,10 +2265,14 @@ async function connectToWhatsApp() {
         if (!state.creds.registered && sock) {
           const code = await sock.requestPairingCode(pairingPhone);
           latestPairingCode = code;
-          console.log('========================================================');
-          console.log(`CODIGO DE PAREAMENTO WHATSAPP: ${code}`);
-          console.log('No celular: Aparelhos Conectados > Conectar com numero.');
-          console.log('========================================================');
+          if (process.env.WA_QR_TERMINAL_ENABLED === 'true') {
+            console.log('========================================================');
+            console.log(`CODIGO DE PAREAMENTO WHATSAPP: ${code}`);
+            console.log('No celular: Aparelhos Conectados > Conectar com numero.');
+            console.log('========================================================');
+          } else {
+            console.log('[PairingCode] Codigo de pareamento gerado (use /qr autenticado ou WA_QR_TERMINAL_ENABLED=true).');
+          }
         }
       } catch (err) {
         console.error('[PairingCode] Erro ao solicitar codigo:', err.message);
@@ -2274,7 +2294,7 @@ async function connectToWhatsApp() {
         console.log('Rota /qr ativa. Acesse /qr e informe o QR_TOKEN configurado.');
       }
       console.log('========================================================');
-      if (process.env.WA_QR_TERMINAL_ENABLED !== 'false') {
+      if (process.env.WA_QR_TERMINAL_ENABLED === 'true') {
         qrcodeTerminal.generate(qr, { small: true });
       }
     }
@@ -2339,9 +2359,16 @@ async function connectToWhatsApp() {
       const from = remote;
       if (!from) continue;
 
+      const unwrappedMsg =
+        msg.message.ephemeralMessage?.message ||
+        msg.message.viewOnceMessage?.message ||
+        msg.message.viewOnceMessageV2?.message ||
+        msg.message.deviceSentMessage?.message ||
+        msg.message;
+
       const rawText = (
-        msg.message.conversation ||
-        msg.message.extendedTextMessage?.text ||
+        unwrappedMsg?.conversation ||
+        unwrappedMsg?.extendedTextMessage?.text ||
         ''
       ).trim();
 
@@ -2403,6 +2430,7 @@ function buildHealthPayload() {
     whatsappStatus: connectionStatus,
     transports: transportRegistry.getStatuses(),
     storageMode,
+    rssMB: Math.round(process.memoryUsage.rss() / 1048576),
     groupsCount: cfg.targetGroups.length,
     levels: cfg.levels,
     locationFilter: cfg.locationFilter || 'todos',
@@ -2557,7 +2585,7 @@ function startHttpServer(portOverride) {
       if (pathname === '/api/channels') {
         const fullPayload = buildChannelsPayload();
         const configuredSecret = (process.env.API_KEY || process.env.QR_TOKEN || '').trim();
-        if (configuredSecret && !isAuthorizedApiKey(req, configuredSecret)) {
+        if (!configuredSecret || !isAuthorizedApiKey(req, configuredSecret)) {
           sendJson(
             res,
             200,
@@ -2609,6 +2637,35 @@ function startHttpServer(portOverride) {
 
         recordFetchStats(stats);
 
+        const scrubContacts = (val) =>
+          String(val || '')
+            .replace(/mailto:[^\s"'<>]+/gi, '[contato removido]')
+            .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[contato removido]');
+
+        const publicJobs = (jobs || []).map((j) => {
+          const rawUrl = String(j.applyUrl || j.url || j.sourceUrl || '').trim();
+          const safeUrl = /^mailto:/i.test(rawUrl) ? '' : rawUrl;
+          return {
+            id: j.id || buildCanonicalId(j),
+            title: j.title || '',
+            company: j.company || '',
+            portal: j.portal || j.source || '',
+            portalId: j.portalId || '',
+            track: j.track || '',
+            level: j.level || '',
+            location: j.location || j.locationLabel || '',
+            salary: j.salary || '',
+            techs: Array.isArray(j.techs) ? j.techs : [],
+            score: j.score ?? null,
+            publishedAt: j.publishedAt || null,
+            visaEligible: Boolean(j.visaEligible),
+            geoEligible: Boolean(j.geoEligible),
+            url: safeUrl,
+            descriptionSnippet: j.descriptionSnippet ? scrubContacts(j.descriptionSnippet).slice(0, 320) : '',
+            validation: j.validation ? { status: j.validation.status, checked: true } : undefined
+          };
+        });
+
         sendJson(
           res,
           200,
@@ -2617,8 +2674,8 @@ function startHttpServer(portOverride) {
             generatedAt: new Date().toISOString(),
             params,
             stats,
-            count: jobs.length,
-            jobs
+            count: publicJobs.length,
+            jobs: publicJobs
           },
           { cors: true }
         );
@@ -2663,6 +2720,14 @@ function startHttpServer(portOverride) {
         if (!isQrWebEnabled()) {
           res.writeHead(404);
           res.end();
+          return;
+        }
+        const clientIp = getClientIp(req, trustProxy);
+        const qrRate = allowApiIp(`qr:${clientIp}`);
+        if (!qrRate.allowed) {
+          res.setHeader('Retry-After', String(qrRate.retryAfterSec));
+          res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Muitas tentativas. Aguarde e tente novamente.\n');
           return;
         }
         res.setHeader('Cache-Control', 'no-store');
@@ -2785,8 +2850,27 @@ function startHttpServer(portOverride) {
         return;
       }
 
+      if (pathname === '/livez') {
+        sendJson(res, 200, { ok: true, alive: true, uptimeSec: Math.round(process.uptime()) }, { cors: true });
+        return;
+      }
+
+      if (pathname === '/readyz') {
+        const dbReady = storageMode !== 'postgres' || Boolean(getPool());
+        const ready = !lastError && dbReady;
+        sendJson(
+          res,
+          ready ? 200 : 503,
+          { ok: ready, ready, storageMode, lastError: lastError || null },
+          { cors: true }
+        );
+        return;
+      }
+
       if (pathname === '/' || pathname === '/health') {
-        sendJson(res, 200, buildHealthPayload(), { cors: true });
+        const healthPayload = buildHealthPayload();
+        const statusCode = lastError ? 503 : 200;
+        sendJson(res, statusCode, healthPayload, { cors: true });
         return;
       }
 
@@ -2868,6 +2952,11 @@ async function startServicesLoop() {
             if (!cmd) return;
             if (cmd.scope === 'admin' && (isGroup || !tgAdmins.has(senderId))) return;
             if (cmd.scope === 'group-admin' && (!isGroup || !tgAdmins.has(senderId))) return;
+            // Opt-out de alertas no privado nunca disputa semafaro nem throttle com buscas
+            if (cmd.action === 'alerts' && !isGroup && /^desligar\b/i.test(String(cmd.args || '').trim())) {
+              await runCommandTree(cmd, from, sendReply);
+              return;
+            }
             if (!traffic.throttle(from)) return;
             const release = traffic.acquire();
             if (!release) {

@@ -52,7 +52,7 @@ function createOutbox(db) {
       const days = Math.max(1, Math.min(90, Number(retentionDays) || 14));
       await db.query(
         `DELETE FROM vz_outbox
-         WHERE status IN ('sent', 'failed')
+         WHERE status IN ('sent', 'failed', 'unknown')
            AND created_at < now() - make_interval(days => $1)`,
         [days]
       );

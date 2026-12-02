@@ -191,27 +191,26 @@ function isValidDirectRecruiterEmail(rawEmail) {
 }
 
 function extractDirectEmailAndSubject(rawText) {
-  const text = sanitizeDashes(decodeHtmlEntities(String(rawText || '')));
+  const text = sanitizeDashes(decodeHtmlEntities(String(rawText || '').slice(0, 20000)));
   if (!text) return { applyEmail: null, applySubject: null, allEmails: [] };
 
   const mailtoMatches = [...text.matchAll(/mailto:([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})(?:\?([^ \n\r"'<>]+))?/gi)];
   const explicitContextMatches = [
     ...text.matchAll(
-      /(?:envie|enviar|mande|encaminhe|candidat[a-z]*|curriculo|currículo|cv|resume|apply(?:\s+at|\s+to)?|send\s+(?:your\s+)?(?:cv|resume|application)\s+to)\b[^\n\r@]{0,55}?([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi
+      /(?:envie|enviar|mande|encaminhe|candidat[a-z]*|curriculo|currículo|cv|resume|interessados|apply(?:\s+at|\s+to)?|send\s+(?:your\s+)?(?:cv|resume|application)\s+to|e-?mail\s+para\s+(?:candidatura|envio|cv))\b[^\n\r@]{0,65}?([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})/gi
     )
   ];
-  const rawMatches = [...text.matchAll(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi)].map((m) => m[0]);
+  const trailingContextMatches = [
+    ...text.matchAll(
+      /([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})[^\n\r]{0,45}?\b(?:curriculo|currículo|cv|resume|candidat[a-z]*|assunto|subject)\b/gi
+    )
+  ];
 
   const cleanEmailAddr = (raw) => String(raw || '').trim().toLowerCase().replace(/[.,;:!?)'"]+$/, '');
 
   const candidates = [];
   const mailtoSubjectsByEmail = new Map();
   const explicitRecruiterSet = new Set();
-
-  for (const em of explicitContextMatches) {
-    const addr = cleanEmailAddr(em[1]);
-    if (addr) explicitRecruiterSet.add(addr);
-  }
 
   for (const mm of mailtoMatches) {
     const addr = cleanEmailAddr(mm[1]);
@@ -230,8 +229,21 @@ function extractDirectEmailAndSubject(rawText) {
       }
     }
   }
-  for (const rm of rawMatches) {
-    candidates.push(cleanEmailAddr(rm));
+
+  for (const em of explicitContextMatches) {
+    const addr = cleanEmailAddr(em[1]);
+    if (addr) {
+      candidates.push(addr);
+      explicitRecruiterSet.add(addr);
+    }
+  }
+
+  for (const tm of trailingContextMatches) {
+    const addr = cleanEmailAddr(tm[1]);
+    if (addr) {
+      candidates.push(addr);
+      explicitRecruiterSet.add(addr);
+    }
   }
 
   const validEmails = [];
@@ -244,7 +256,8 @@ function extractDirectEmailAndSubject(rawText) {
   }
 
   const rankEmail = (addr) =>
-    (explicitRecruiterSet.has(addr) ? 2 : 0) + (isCorporateEmailDomain(addr) ? 1 : 0);
+    (mailtoSubjectsByEmail.has(addr) ? 3 : explicitRecruiterSet.has(addr) ? 2 : 0) +
+    (isCorporateEmailDomain(addr) ? 1 : 0);
 
   validEmails.sort((a, b) => rankEmail(b) - rankEmail(a));
   const applyEmail = validEmails[0] || null;

@@ -1,6 +1,8 @@
 const axios = require('axios');
 const crypto = require('crypto');
 const dns = require('node:dns').promises;
+const http = require('node:http');
+const https = require('node:https');
 const net = require('node:net');
 
 const MAX_MANUAL_REDIRECTS = 5;
@@ -348,29 +350,84 @@ function isPrivateOrReservedIpv4(ip) {
   return false;
 }
 
+function expandIpv6ToGroups(ip) {
+  const clean = String(ip || '').trim().toLowerCase().split('%')[0];
+  if (!clean || net.isIP(clean) !== 6) return null;
+
+  let normalized = clean;
+  const lastColon = normalized.lastIndexOf(':');
+  const tail = normalized.slice(lastColon + 1);
+  if (tail.includes('.') && net.isIP(tail) === 4) {
+    const octets = tail.split('.').map(Number);
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (missing < 0) return null;
+
+  const full = [...left, ...Array(missing).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const groups = full.map((g) => parseInt(g, 16));
+  if (groups.some((n) => !Number.isInteger(n) || n < 0 || n > 0xffff)) return null;
+  return groups;
+}
+
+function ipv4FromTwoGroups(hi, lo) {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 function isPrivateOrReservedIp(address) {
-  const ip = String(address || '').trim().toLowerCase();
+  const ip = String(address || '').trim().toLowerCase().split('%')[0];
   const family = net.isIP(ip);
   if (family === 4) return isPrivateOrReservedIpv4(ip);
   if (family === 6) {
-    if (ip === '::' || ip === '::1') return true;
-    if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // ULA fc00::/7
-    if (ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
-      return true; // link-local fe80::/10
+    const g = expandIpv6ToGroups(ip);
+    if (!g) return true;
+
+    // ::ffff:0:0/96 (IPv4-mapped IPv6, both dotted and hex forms)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+      return isPrivateOrReservedIpv4(ipv4FromTwoGroups(g[6], g[7]));
     }
-    if (ip.startsWith('ff')) return true; // multicast
-    const v4Mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (v4Mapped) return isPrivateOrReservedIpv4(v4Mapped[1]);
+    // ::/96 (deprecated IPv4-compatible, including :: and ::1)
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      return true;
+    }
+    // 64:ff9b::/96 (NAT64 well-known) and 64:ff9b:1::/48 (NAT64 local)
+    if (g[0] === 0x0064 && g[1] === 0xff9b) {
+      return true;
+    }
+    // Only Global Unicast 2000::/3 is public; everything else (ULA fc00::/7, link-local fe80::/10, multicast ff00::/8, 100::/64, etc.) is reserved
+    if ((g[0] & 0xe000) !== 0x2000) return true;
+    // Reserved blocks inside 2000::/3:
+    // 2001:db8::/32 (documentation), 2001::/23 (IETF/Teredo/benchmark), 2002::/16 (6to4)
+    if (g[0] === 0x2001 && (g[1] === 0x0db8 || g[1] < 0x0200)) return true;
+    if (g[0] === 0x2002) return true;
     return false;
   }
   return true;
 }
 
-async function assertPublicHttpUrl(rawUrl, lookupFn = dns.lookup) {
+async function resolvePublicHttpTarget(rawUrl, lookupFn = dns.lookup) {
   if (!isSafeHttpUrl(rawUrl)) {
     throw Object.assign(new Error('invalid_url_protocol'), { code: 'ERR_SSRF_BLOCKED' });
   }
   const parsed = new URL(rawUrl.trim());
+  if (parsed.username || parsed.password) {
+    throw Object.assign(new Error('blocked_url_credentials'), { code: 'ERR_SSRF_BLOCKED' });
+  }
+  const defaultPort = parsed.protocol === 'https:' ? '443' : '80';
+  const effectivePort = parsed.port || defaultPort;
+  if (effectivePort !== '80' && effectivePort !== '443') {
+    throw Object.assign(new Error('blocked_url_port'), { code: 'ERR_SSRF_BLOCKED' });
+  }
+
   const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
 
   if (
@@ -383,55 +440,108 @@ async function assertPublicHttpUrl(rawUrl, lookupFn = dns.lookup) {
     throw Object.assign(new Error('blocked_internal_hostname'), { code: 'ERR_SSRF_BLOCKED' });
   }
 
-  if (net.isIP(hostname)) {
+  const ipFamily = net.isIP(hostname);
+  if (ipFamily) {
     if (isPrivateOrReservedIp(hostname)) {
       throw Object.assign(new Error('blocked_private_ip'), { code: 'ERR_SSRF_BLOCKED' });
     }
-    return parsed.toString();
+    return {
+      url: parsed.toString(),
+      hostname,
+      addresses: [{ address: hostname, family: ipFamily }]
+    };
   }
 
   const records = await lookupFn(hostname, { all: true, verbatim: true });
   if (!Array.isArray(records) || records.length === 0) {
     throw Object.assign(new Error('dns_empty'), { code: 'ENOTFOUND' });
   }
+  const addresses = [];
   for (const rec of records) {
     if (isPrivateOrReservedIp(rec.address)) {
       throw Object.assign(new Error('blocked_private_dns_target'), { code: 'ERR_SSRF_BLOCKED' });
     }
+    const family = rec.family || net.isIP(rec.address);
+    if (family === 4 || family === 6) {
+      addresses.push({ address: rec.address, family });
+    }
   }
-  return parsed.toString();
+  if (addresses.length === 0) {
+    throw Object.assign(new Error('dns_empty'), { code: 'ENOTFOUND' });
+  }
+  return { url: parsed.toString(), hostname, addresses };
+}
+
+async function assertPublicHttpUrl(rawUrl, lookupFn = dns.lookup) {
+  const target = await resolvePublicHttpTarget(rawUrl, lookupFn);
+  return target.url;
+}
+
+function createPinnedAgents(expectedHostname, pinnedAddresses) {
+  const safeHost = String(expectedHostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const list = Array.isArray(pinnedAddresses) ? pinnedAddresses : [];
+  const pinnedLookup = (hostname, opts, callback) => {
+    const cb = typeof opts === 'function' ? opts : callback;
+    const optionsObj = typeof opts === 'object' && opts ? opts : {};
+    const requested = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (requested !== safeHost || list.length === 0) {
+      return cb(Object.assign(new Error('ssrf_pinned_host_mismatch'), { code: 'ERR_SSRF_BLOCKED' }));
+    }
+    const filtered =
+      optionsObj.family === 4 || optionsObj.family === 6
+        ? list.filter((r) => r.family === optionsObj.family)
+        : list;
+    const chosen = filtered.length > 0 ? filtered : list;
+    if (optionsObj.all) {
+      return cb(null, chosen.map((r) => ({ address: r.address, family: r.family })));
+    }
+    return cb(null, chosen[0].address, chosen[0].family);
+  };
+  return {
+    httpAgent: new http.Agent({ keepAlive: false, lookup: pinnedLookup }),
+    httpsAgent: new https.Agent({ keepAlive: false, lookup: pinnedLookup })
+  };
 }
 
 async function fetchHttpText(url, timeoutMs, lookupFn = dns.lookup) {
-  let currentUrl = await assertPublicHttpUrl(url, lookupFn);
+  let target = await resolvePublicHttpTarget(url, lookupFn);
 
   for (let hop = 0; hop <= MAX_MANUAL_REDIRECTS; hop += 1) {
-    const res = await axios.get(currentUrl, {
-      timeout: timeoutMs,
-      maxRedirects: 0,
-      maxContentLength: 1024 * 1024,
-      maxBodyLength: 1024 * 1024,
-      responseType: 'text',
-      transformResponse: [(data) => (typeof data === 'string' ? data.slice(0, MAX_INSPECT_BYTES) : data)],
-      validateStatus: () => true,
-      headers: {
-        'User-Agent': USER_AGENT,
-        Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7'
-      }
-    });
+    const { httpAgent, httpsAgent } = createPinnedAgents(target.hostname, target.addresses);
+    let res;
+    try {
+      res = await axios.get(target.url, {
+        timeout: timeoutMs,
+        maxRedirects: 0,
+        maxContentLength: 1024 * 1024,
+        maxBodyLength: 1024 * 1024,
+        httpAgent,
+        httpsAgent,
+        responseType: 'text',
+        transformResponse: [(data) => (typeof data === 'string' ? data.slice(0, MAX_INSPECT_BYTES) : data)],
+        validateStatus: () => true,
+        headers: {
+          'User-Agent': USER_AGENT,
+          Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7'
+        }
+      });
+    } finally {
+      httpAgent.destroy();
+      httpsAgent.destroy();
+    }
 
     if ([301, 302, 303, 307, 308].includes(res.status) && res.headers?.location) {
       if (hop === MAX_MANUAL_REDIRECTS) {
         throw Object.assign(new Error('too_many_redirects'), { code: 'ERR_TOO_MANY_REDIRECTS' });
       }
-      const nextUrl = new URL(res.headers.location, currentUrl).toString();
-      currentUrl = await assertPublicHttpUrl(nextUrl, lookupFn);
+      const nextUrl = new URL(res.headers.location, target.url).toString();
+      target = await resolvePublicHttpTarget(nextUrl, lookupFn);
       continue;
     }
 
     const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data || '');
-    return { statusCode: res.status, finalUrl: currentUrl, body };
+    return { statusCode: res.status, finalUrl: target.url, body };
   }
 
   throw Object.assign(new Error('too_many_redirects'), { code: 'ERR_TOO_MANY_REDIRECTS' });
@@ -928,21 +1038,32 @@ function createValidator(options = {}) {
       statusCode = res.statusCode;
       body = res.body || '';
     } else {
-      const res = await axios.post(
-        'https://www.apinfo.com/apinfo/inc/list4.cfm',
-        `tcv=1&pag=1&keyw=${encodeURIComponent(codvaga)}&onde=1&andor=1`,
-        {
-          timeout: reqTimeout,
-          responseType: 'arraybuffer',
-          maxContentLength: MAX_INSPECT_BYTES,
-          maxBodyLength: MAX_INSPECT_BYTES,
-          validateStatus: () => true,
-          headers: {
-            'User-Agent': USER_AGENT,
-            'Content-Type': 'application/x-www-form-urlencoded'
+      const target = await resolvePublicHttpTarget('https://www.apinfo.com/apinfo/inc/list4.cfm');
+      const { httpAgent, httpsAgent } = createPinnedAgents(target.hostname, target.addresses);
+      let res;
+      try {
+        res = await axios.post(
+          target.url,
+          `tcv=1&pag=1&keyw=${encodeURIComponent(codvaga)}&onde=1&andor=1`,
+          {
+            timeout: reqTimeout,
+            maxRedirects: 0,
+            httpAgent,
+            httpsAgent,
+            responseType: 'arraybuffer',
+            maxContentLength: MAX_INSPECT_BYTES,
+            maxBodyLength: MAX_INSPECT_BYTES,
+            validateStatus: () => true,
+            headers: {
+              'User-Agent': USER_AGENT,
+              'Content-Type': 'application/x-www-form-urlencoded'
+            }
           }
-        }
-      );
+        );
+      } finally {
+        httpAgent.destroy();
+        httpsAgent.destroy();
+      }
       statusCode = res.status;
       body = Buffer.from(res.data || '').toString('latin1');
     }
@@ -1499,5 +1620,7 @@ module.exports = {
   normalizeText,
   stripHtmlToText,
   isPrivateOrReservedIp,
-  assertPublicHttpUrl
+  assertPublicHttpUrl,
+  resolvePublicHttpTarget,
+  createPinnedAgents
 };

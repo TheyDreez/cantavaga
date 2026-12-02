@@ -9,6 +9,10 @@ const fold = (text) =>
     .replace(/\p{M}/gu, '')
     .toLowerCase();
 
+const MAX_MEMORY_SAVED_USERS = 300;
+const MAX_MEMORY_SAVED_PER_USER = 50;
+const MAX_MEMORY_REPORTS = 1000;
+
 const memoryCards = new Map();
 const memorySaved = new Map();
 const memoryReports = new Set();
@@ -116,8 +120,16 @@ async function personalCommand(db, cmd, jid, sendReply, allowAlerts) {
         return sendReply('Vaga removida das salvas.');
       }
       if (!memoryCards.has(id)) return sendReply('ID de vaga nao encontrado.');
+      set.delete(id);
       set.add(id);
+      if (set.size > MAX_MEMORY_SAVED_PER_USER) {
+        set.delete(set.values().next().value);
+      }
+      memorySaved.delete(jid);
       memorySaved.set(jid, set);
+      if (memorySaved.size > MAX_MEMORY_SAVED_USERS) {
+        memorySaved.delete(memorySaved.keys().next().value);
+      }
       return sendReply('Vaga salva.');
     }
     const [id, reason] = args;
@@ -125,7 +137,11 @@ async function personalCommand(db, cmd, jid, sendReply, allowAlerts) {
       return sendReply('Use !reportar ID fechou, pais, duplicada ou suspeita.');
     }
     if (!memoryCards.has(id)) return sendReply('ID de vaga nao encontrado.');
-    memoryReports.add(`${jid}:${id}:${reason}`);
+    const reportKey = `${jid}:${id}:${reason}`;
+    memoryReports.add(reportKey);
+    if (memoryReports.size > MAX_MEMORY_REPORTS) {
+      memoryReports.delete(memoryReports.values().next().value);
+    }
     return sendReply('Relato registrado para triagem.');
   }
 
