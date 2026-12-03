@@ -115,3 +115,46 @@ test('HTTP endpoints: /livez, /readyz e /api/channels anonimo sem API_KEY', asyn
     if (prevQr !== undefined) process.env.QR_TOKEN = prevQr;
   }
 });
+
+test('WhatsApp & Telegram command reception fixes (nested wrappers, append, /start, operator group)', () => {
+  const { extractIncomingCommandText, isRecentFromMeAppend } = require('../index');
+  const { parseCommand } = require('../src/commandTree');
+  const { createTrafficGuard } = require('../src/trafficGuard');
+
+  const nestedMsg = {
+    message: {
+      deviceSentMessage: {
+        destinationJid: '5515988293609@s.whatsapp.net',
+        message: {
+          ephemeralMessage: {
+            message: {
+              extendedTextMessage: { text: '!vagas remoto' }
+            }
+          }
+        }
+      }
+    }
+  };
+  assert.equal(extractIncomingCommandText(nestedMsg), '!vagas remoto');
+
+  const nowMs = 1700000000000;
+  assert.equal(
+    isRecentFromMeAppend({ key: { fromMe: true }, messageTimestamp: Math.floor(nowMs / 1000) - 5 }, 'append', nowMs),
+    true
+  );
+  assert.equal(
+    isRecentFromMeAppend({ key: { fromMe: true }, messageTimestamp: Math.floor(nowMs / 1000) - 180 }, 'append', nowMs),
+    false
+  );
+  assert.equal(
+    isRecentFromMeAppend({ key: { fromMe: false }, messageTimestamp: Math.floor(nowMs / 1000) - 5 }, 'append', nowMs),
+    false
+  );
+
+  assert.deepEqual(parseCommand('!start'), { scope: 'public', action: 'help' });
+  assert.deepEqual(parseCommand('!help'), { scope: 'public', action: 'help' });
+
+  const guard = createTrafficGuard({}, Date.now, { getApprovedGroups: () => ['111@g.us'] });
+  assert.equal(guard.allow({ id: 'm1', remoteJid: '999@g.us', fromMe: true }, 'public'), true);
+  assert.equal(guard.allow({ id: 'm2', remoteJid: '999@g.us', fromMe: false }, 'public'), false);
+});

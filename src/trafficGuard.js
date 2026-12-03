@@ -64,7 +64,7 @@ function createTrafficGuard(env = process.env, now = Date.now, options = {}) {
     }
 
     if (group && !isApprovedGroup(rawJid)) {
-      return false;
+      return isOperator(key, null);
     }
     return true;
   }

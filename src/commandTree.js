@@ -23,6 +23,9 @@ function parseCommand(input) {
 
   switch (root.toLowerCase()) {
     case '!ajuda':
+    case '!help':
+    case '!start':
+    case '!menu':
       return { scope, action: 'help' };
     case '!alertas':
       return { scope, action: 'alerts', args };

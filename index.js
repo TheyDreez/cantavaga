@@ -2214,6 +2214,68 @@ function scheduleReconnect(delayMs = 5000) {
   }, delayMs);
 }
 
+const sentBotMessageIds = new Set();
+
+function rememberBotMessageId(id) {
+  if (!id) return;
+  sentBotMessageIds.add(id);
+  if (sentBotMessageIds.size > 200) {
+    sentBotMessageIds.delete(sentBotMessageIds.values().next().value);
+  }
+}
+
+function unwrapBaileysMessage(message) {
+  let current = message;
+  for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth += 1) {
+    if (current.ephemeralMessage?.message) {
+      current = current.ephemeralMessage.message;
+    } else if (current.viewOnceMessage?.message) {
+      current = current.viewOnceMessage.message;
+    } else if (current.viewOnceMessageV2?.message) {
+      current = current.viewOnceMessageV2.message;
+    } else if (current.viewOnceMessageV2Extension?.message) {
+      current = current.viewOnceMessageV2Extension.message;
+    } else if (current.deviceSentMessage?.message) {
+      current = current.deviceSentMessage.message;
+    } else if (current.documentWithCaptionMessage?.message) {
+      current = current.documentWithCaptionMessage.message;
+    } else if (current.editedMessage?.message?.protocolMessage?.editedMessage) {
+      current = current.editedMessage.message.protocolMessage.editedMessage;
+    } else if (current.editedMessage?.message) {
+      current = current.editedMessage.message;
+    } else {
+      break;
+    }
+  }
+  return current || null;
+}
+
+function extractIncomingCommandText(msg) {
+  const unwrapped = unwrapBaileysMessage(msg?.message);
+  if (!unwrapped) return '';
+  return String(
+    unwrapped.conversation ||
+      unwrapped.extendedTextMessage?.text ||
+      unwrapped.imageMessage?.caption ||
+      unwrapped.videoMessage?.caption ||
+      ''
+  ).trim();
+}
+
+function isRecentFromMeAppend(msg, type, nowMs = Date.now()) {
+  if (type !== 'append' || msg?.key?.fromMe !== true) return false;
+  const rawTs = msg?.messageTimestamp;
+  const tsSec =
+    typeof rawTs === 'number'
+      ? rawTs
+      : typeof rawTs === 'object' && rawTs !== null && typeof rawTs.toNumber === 'function'
+      ? rawTs.toNumber()
+      : Number(rawTs);
+  if (!Number.isFinite(tsSec) || tsSec <= 0) return false;
+  const ageMs = nowMs - tsSec * 1000;
+  return ageMs >= -15000 && ageMs <= 60000;
+}
+
 async function connectToWhatsApp() {
   const baileys = await import('@whiskeysockets/baileys');
   const makeWASocket = baileys.default?.default || baileys.default || baileys.makeWASocket;
@@ -2353,24 +2415,14 @@ async function connectToWhatsApp() {
         continue;
       }
 
-      if (type !== 'notify') continue;
+      if (type !== 'notify' && !isRecentFromMeAppend(msg, type)) continue;
       if (!msg.message) continue;
+      if (msg?.key?.id && sentBotMessageIds.has(msg.key.id)) continue;
 
       const from = remote;
       if (!from) continue;
 
-      const unwrappedMsg =
-        msg.message.ephemeralMessage?.message ||
-        msg.message.viewOnceMessage?.message ||
-        msg.message.viewOnceMessageV2?.message ||
-        msg.message.deviceSentMessage?.message ||
-        msg.message;
-
-      const rawText = (
-        unwrappedMsg?.conversation ||
-        unwrappedMsg?.extendedTextMessage?.text ||
-        ''
-      ).trim();
+      const rawText = extractIncomingCommandText(msg);
 
       if (!rawText || rawText.length > 512) continue;
       if (msg.key.fromMe && !rawText.startsWith('!')) continue;
@@ -2379,7 +2431,11 @@ async function connectToWhatsApp() {
       if (!command) continue;
 
       const mode = command.scope;
-      if (!traffic.allow(msg.key, mode)) continue;
+      const chatKind = from.endsWith('@g.us') ? 'group' : 'direct';
+      if (!traffic.allow(msg.key, mode)) {
+        console.log(`[WA Cmd] Bloqueado por policy (action=${command.action}, scope=${mode}, chat=${chatKind}, fromMe=${Boolean(msg.key?.fromMe)})`);
+        continue;
+      }
 
       const isOptOut =
         command.action === 'alerts' &&
@@ -2387,19 +2443,26 @@ async function connectToWhatsApp() {
         !from.endsWith('@g.us');
 
       const release = isOptOut ? () => {} : traffic.acquire();
-      if (!release) continue;
+      if (!release) {
+        console.log(`[WA Cmd] Bloqueado por concorrencia/RSS (action=${command.action}, chat=${chatKind})`);
+        continue;
+      }
 
       const throttleKey = from.endsWith('@g.us')
         ? `${from}:${msg.key?.participant || from}`
         : from;
       if (!isOptOut && mode === 'public' && !traffic.throttle(throttleKey)) {
+        console.log(`[WA Cmd] Bloqueado por throttle 5s (action=${command.action}, chat=${chatKind})`);
         release();
         continue;
       }
 
+      console.log(`[WA Cmd] Executando action=${command.action} mode=${command.mode || '-'} chat=${chatKind} type=${type}`);
+
       const sendReply = async (replyText) => {
         if (!sock) return;
-        await sock.sendMessage(from, { text: sanitizeDashes(replyText) });
+        const sent = await sock.sendMessage(from, { text: sanitizeDashes(replyText) });
+        rememberBotMessageId(sent?.key?.id);
       };
 
       try {
@@ -2964,7 +3027,15 @@ async function startServicesLoop() {
               return;
             }
             try {
+              console.log(`[TG Cmd] Executando action=${cmd.action} mode=${cmd.mode || '-'} group=${Boolean(isGroup)}`);
               await runCommandTree(cmd, from, sendReply);
+            } catch (cmdErr) {
+              console.error('[Telegram Comando ERRO]', cmdErr.code || cmdErr.name || cmdErr.message);
+              try {
+                await sendReply('Erro temporario ao processar seu comando. Tente novamente em instantes.');
+              } catch {
+                // ignore secondary send failure
+              }
             } finally {
               release();
             }
@@ -3095,6 +3166,8 @@ module.exports = {
   handleNewsletterMessage,
   syncWhatsAppChannels,
   extractMessageText,
+  extractIncomingCommandText,
+  isRecentFromMeAppend,
   fetchDirectForApi,
   buildChannelsPayload,
   parseEmailCommandArgs,
