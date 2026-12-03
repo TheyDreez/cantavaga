@@ -1559,6 +1559,14 @@ async function fetchNoFluffJobsPortal(statsTracker) {
       statsTracker.rejectedNonTech += 1;
       continue;
     }
+    const visaEvidenceText = `${j.title || ''} ${j.location || ''} ${j.category || ''} ${j.technology || ''} ${(j.perks || []).join(' ')}`;
+    const hasVisaSignal =
+      /\b(visa\s+sponsor|visa\s+support|relocation|work\s+permit|blue\s+card|sponsorship)\b/i.test(visaEvidenceText) &&
+      !/\b(no\s+visa|without\s+visa|no\s+relocation|eu\s+work\s+permit\s+required)\b/i.test(visaEvidenceText);
+    if (!hasVisaSignal) {
+      statsTracker.rejectedGeo += 1;
+      continue;
+    }
     candidates.push(
       buildGringaJob({
         portalId: 'nofluffjobs',

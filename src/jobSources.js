@@ -319,8 +319,14 @@ function decodeHtmlEntities(str) {
     .replace(/&#x2F;/gi, '/')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
-    .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    .replace(/&#(\d+);/g, (m, code) => {
+      const n = Number(code);
+      return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (m, hex) => {
+      const n = parseInt(hex, 16);
+      return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+    });
 }
 
 function cleanSnippet(rawText, maxLen = 420) {

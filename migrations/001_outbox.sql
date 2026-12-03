@@ -1,3 +1,8 @@
+CREATE TABLE IF NOT EXISTS seen_jobs (
+  nano_id TEXT PRIMARY KEY,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS vz_jobs (
   id text PRIMARY KEY CHECK (id ~ '^[0-9a-f]{12}$'),
   job_key text NOT NULL UNIQUE,

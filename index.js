@@ -91,6 +91,7 @@ function getTelegramAdminSet() {
 
 const AUTH_DIR = path.join(__dirname, 'auth_info');
 const runtimeToken = process.env.QR_TOKEN || crypto.randomBytes(16).toString('hex');
+const qrSessionToken = crypto.createHmac('sha256', runtimeToken).update('cantavaga-qr-session').digest('hex');
 const isQrWebEnabled = () => process.env.WA_QR_WEB_ENABLED === 'true';
 const groupBroadcastEnabled = () => process.env.WA_AUTO_BROADCAST_ENABLED !== 'false';
 const privateAlertsEnabled = () => process.env.WA_PRIVATE_ALERTS_ENABLED !== 'false';
@@ -102,6 +103,10 @@ const apiLimiter = createConcurrencyLimiter(process.env.API_MAX_CONCURRENT || 2)
 const allowApiIp = createIpRateLimiter({
   windowMs: 60000,
   maxRequests: Number(process.env.API_RATE_LIMIT_PER_MIN) || 20
+});
+const allowQrAuthIp = createIpRateLimiter({
+  windowMs: 60000,
+  maxRequests: 5
 });
 let drainingOutbox = false;
 let outboxTimer = null;
@@ -247,7 +252,8 @@ async function fetchGringaForApi(searchParams, cfg = loadConfig()) {
     portal: params.portal,
     maxAgeDays: params.maxAgeDays,
     minScore: params.minScore,
-    validateLinks: params.validate
+    validateLinks: params.validate,
+    companyBlocklist: cfg.companyBlocklist
   });
 
   if (result.jobs.length === 0 && hasFilter && (!hasExplicitMaxAge || !hasExplicitMinScore)) {
@@ -1540,7 +1546,7 @@ async function runCommandTree(cmd, from, sendReply) {
       return handleGringaCommand(cleanArgs, sendReply, config);
     }
 
-    const effectiveTrack = cmd.mode === 'visa' ? 'visa' : parsed.track === 'visa' ? 'visa' : 'remote';
+    const effectiveTrack = cmd.mode === 'visa' ? 'visa' : parsed.track;
     desiredCount = Math.min(parsed.limit || 5, 8);
     const baseMaxAge = config.gringaMaxAgeDays || 10;
     const baseMinScore = config.gringaMinScore !== undefined ? config.gringaMinScore : 55;
@@ -1554,7 +1560,8 @@ async function runCommandTree(cmd, from, sendReply) {
       limit: Math.max(desiredCount * 2, 12),
       maxAgeDays: baseMaxAge,
       minScore: isFiltered ? Math.min(baseMinScore, 45) : baseMinScore,
-      validateLinks: config.enableLinkCheck !== false
+      validateLinks: config.enableLinkCheck !== false,
+      companyBlocklist: config.companyBlocklist
     });
     if ((!res.jobs || res.jobs.length === 0) && isFiltered) {
       res = await fetchHotGringaJobs({
@@ -1565,7 +1572,8 @@ async function runCommandTree(cmd, from, sendReply) {
         limit: Math.max(desiredCount * 2, 12),
         maxAgeDays: Math.max(baseMaxAge, 14),
         minScore: 20,
-        validateLinks: config.enableLinkCheck !== false
+        validateLinks: config.enableLinkCheck !== false,
+        companyBlocklist: config.companyBlocklist
       });
     }
     recordFetchStats(res.stats);
@@ -1764,7 +1772,7 @@ async function handleCommand({ rawText, from, sendReply }) {
   if (text === '!vagas pausar' || text === '!vagas silencio' || text === '!vagas autopost off') {
     config.autoBroadcast = false;
     await saveConfig(config);
-    await sendReply('Disparos automaticos *PAUSADOS* em todos os grupos. Os comandos manuais (*!gringa*, *!email*, *!vagas*) continuam funcionando normalmente. Use *!vagas retomar* quando quiser reativar.');
+    await sendReply('Disparos automaticos *PAUSADOS* (grupos e alertas privados). Os comandos manuais (*!gringa*, *!email*, *!vagas*) continuam funcionando normalmente. Use *!vagas retomar* quando quiser reativar.');
     return true;
   }
 
@@ -2309,7 +2317,7 @@ async function connectToWhatsApp() {
     ...(version ? { version } : {}),
     auth: state,
     printQRInTerminal: false,
-    logger: pino({ level: 'silent' }),
+    logger: pino({ level: process.env.WA_LOG_LEVEL || 'error' }),
     browser: Browsers ? Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '22.04'],
     markOnlineOnConnect: false,
     syncFullHistory: false,
@@ -2413,6 +2421,15 @@ async function connectToWhatsApp() {
         // Posts de canais chegam como 'append'/'notify'. Nunca respondemos dentro de canais.
         handleNewsletterMessage(msg);
         continue;
+      }
+
+      const rawTextPreview = extractIncomingCommandText(msg);
+      const topKeys = msg?.message ? Object.keys(msg.message).join(',') : 'none';
+      const chatKindDiag = remote?.endsWith('@g.us') ? 'group' : remote?.endsWith('@lid') ? 'lid' : 'direct';
+      if (msg?.key?.fromMe || rawTextPreview.startsWith('!') || msg?.messageStubType) {
+        console.log(
+          `[WA Event] type=${type} chat=${chatKindDiag} fromMe=${Boolean(msg?.key?.fromMe)} stub=${msg?.messageStubType || '-'} keys=${topKeys} startsBang=${rawTextPreview.startsWith('!')}`
+        );
       }
 
       if (type !== 'notify' && !isRecentFromMeAppend(msg, type)) continue;
@@ -2565,7 +2582,7 @@ function isAuthorizedQrRequest(req) {
   if (!runtimeToken) return false;
   if (isAuthorizedApiKey(req, runtimeToken)) return true;
   const cookies = parseCookies(req);
-  if (cookies.vz_qr_auth && timingSafeStringEqual(cookies.vz_qr_auth, runtimeToken)) {
+  if (cookies.vz_qr_auth && timingSafeStringEqual(cookies.vz_qr_auth, qrSessionToken)) {
     return true;
   }
   return false;
@@ -2594,8 +2611,12 @@ function startHttpServer(portOverride) {
           sendJson(res, 405, { ok: false, error: 'Method not allowed' }, { cors: true });
           return;
         }
+        const isPublicSanitizedApi =
+          pathname === '/api/gringa' ||
+          pathname === '/api/gringa/portals' ||
+          pathname === '/api/channels';
         const configuredApiKey = (process.env.API_KEY || '').trim();
-        if (configuredApiKey && !isAuthorizedApiKey(req, configuredApiKey)) {
+        if (!isPublicSanitizedApi && configuredApiKey && !isAuthorizedApiKey(req, configuredApiKey)) {
           sendJson(res, 401, { ok: false, error: 'Unauthorized' }, { cors: true });
           return;
         }
@@ -2647,16 +2668,16 @@ function startHttpServer(portOverride) {
 
       if (pathname === '/api/channels') {
         const fullPayload = buildChannelsPayload();
-        const configuredSecret = (process.env.API_KEY || process.env.QR_TOKEN || '').trim();
+        const configuredSecret = (process.env.API_KEY || '').trim();
         if (!configuredSecret || !isAuthorizedApiKey(req, configuredSecret)) {
           sendJson(
             res,
             200,
             {
               ok: true,
-              listenEnabled: fullPayload.listenEnabled,
-              channelsCount: Array.isArray(fullPayload.channels) ? fullPayload.channels.length : 0,
-              capturedJobsCount: fullPayload.capturedJobsCount || 0
+              listenEnabled: Boolean(fullPayload.listenWhatsAppChannels),
+              channelsCount: Array.isArray(fullPayload.whatsappChannels) ? fullPayload.whatsappChannels.length : 0,
+              capturedJobsCount: Number(fullPayload.ingestion?.storedCount || 0)
             },
             { cors: true }
           );
@@ -2786,7 +2807,7 @@ function startHttpServer(portOverride) {
           return;
         }
         const clientIp = getClientIp(req, trustProxy);
-        const qrRate = allowApiIp(`qr:${clientIp}`);
+        const qrRate = allowQrAuthIp(clientIp);
         if (!qrRate.allowed) {
           res.setHeader('Retry-After', String(qrRate.retryAfterSec));
           res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -2803,11 +2824,15 @@ function startHttpServer(portOverride) {
           res.end('Token invalido.\n');
           return;
         }
-        const isHttps = /^https:\/\//i.test(process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || '');
+        const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+        const isHttps =
+          /^https:\/\//i.test(process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || '') ||
+          (trustProxy && forwardedProto === 'https');
         const cookieParts = [
-          `vz_qr_auth=${encodeURIComponent(runtimeToken)}`,
+          `vz_qr_auth=${encodeURIComponent(qrSessionToken)}`,
           'HttpOnly',
           'SameSite=Strict',
+          'Max-Age=900',
           'Path=/qr'
         ];
         if (isHttps) cookieParts.push('Secure');
@@ -2924,7 +2949,7 @@ function startHttpServer(portOverride) {
         sendJson(
           res,
           ready ? 200 : 503,
-          { ok: ready, ready, storageMode, lastError: lastError || null },
+          { ok: ready, ready, storageMode, hasError: Boolean(lastError) },
           { cors: true }
         );
         return;
@@ -3020,7 +3045,8 @@ async function startServicesLoop() {
               await runCommandTree(cmd, from, sendReply);
               return;
             }
-            if (!traffic.throttle(from)) return;
+            const tgThrottleKey = isGroup ? `${from}:${senderId}` : from;
+            if (cmd.scope === 'public' && !traffic.throttle(tgThrottleKey)) return;
             const release = traffic.acquire();
             if (!release) {
               await sendReply('Estou ocupado com outra busca agora. Tente novamente em alguns segundos.');

@@ -705,7 +705,7 @@ async function fetchDirectContactJobs(options = {}) {
   if (scope === 'all' || scope === 'br') {
     tasks.push(
       fetchAllSources({
-        sources: ['github', 'telegram', 'apinfo'],
+        sources: ['github', 'telegram', 'apinfo', 'devvagas'],
         includeRemoteEn: false,
         maxAgeDays,
         resolveDetails: false,

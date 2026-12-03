@@ -1,7 +1,7 @@
 'use strict';
 
 const help =
-  '*Vaguinhas*\n' +
+  '*CantaVaga*\n' +
   '!vagas [termos] | Buscar vagas abertas\n' +
   '!vagas remoto / sp / sorocaba | Filtrar regiao\n' +
   '!gringa [stack] | Remoto USD/EUR elegivel ao Brasil\n' +

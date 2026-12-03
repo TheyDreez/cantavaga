@@ -11,7 +11,7 @@
    - `WA_AUTO_BROADCAST_ENABLED`: padrao `true` (defina `false` para desligar envios automaticos em grupos).
    - `WA_PRIVATE_ALERTS_ENABLED`: padrao `true` (envia apenas para quem ativou voluntariamente via `!alertas ligar`).
    - `WA_NEWSLETTER_ENABLED`: padrao `true` (defina `false` para pausar escuta de canais `@newsletter`).
-   - `QR_TOKEN` e `WA_QR_WEB_ENABLED`: protegem a rota `/qr` com `Authorization: Bearer <token>` ou `?token=<token>` e cabecalhos `no-store`.
+   - `QR_TOKEN` e `WA_QR_WEB_ENABLED`: protegem a rota `/qr` com `Authorization: Bearer <token>` ou formulario `POST /qr/auth` (cookie `HttpOnly`, `SameSite=Strict`, `Max-Age=900`) e cabecalhos `no-store`.
 
 ## Arvore de Comandos Consolidada
 

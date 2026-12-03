@@ -13,7 +13,5 @@ END $$;
 -- Indice para evitar full table scan no prune de seen_jobs
 CREATE INDEX IF NOT EXISTS seen_jobs_created_at_idx ON seen_jobs (created_at DESC);
 
--- Indice para acelerar a checagem diaria de alertas enviados/pendentes
-CREATE INDEX IF NOT EXISTS vz_outbox_alert_lookup_idx
-  ON vz_outbox (destination_id, alert_day)
-  WHERE delivery_kind = 'alert' AND status <> 'failed';
+-- Remove indice duplicado caso criado em versao anterior (coberto por vz_alert_daily)
+DROP INDEX IF EXISTS vz_outbox_alert_lookup_idx;
